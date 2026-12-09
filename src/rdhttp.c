@@ -86,6 +86,11 @@ static rd_http_error_t *rd_http_error_new(int code, const char *fmt, ...) {
 /**
  * @brief Same as rd_http_error_new() but reads the error string from the
  *        provided buffer.
+ *
+ * The error string is never empty: a body whose text is empty, because the
+ * body is empty or starts with a NUL byte, gives the same error string as no
+ * body. Callers such as the OIDC token refresh record and retry only an error
+ * that has a string.
  */
 static rd_http_error_t *rd_http_error_new_from_buf(int code,
                                                    const rd_buf_t *rbuf) {
@@ -106,7 +111,27 @@ static rd_http_error_t *rd_http_error_new_from_buf(int code,
         rd_slice_read(&slice, herr->errstr, len);
         herr->errstr[len] = '\0';
 
+        if (!*herr->errstr) {
+                rd_http_error_destroy(herr);
+                return rd_http_error_new(
+                    code, "Server did not provide an error string");
+        }
+
         return herr;
+}
+
+/**
+ * @brief The error of a transfer that libcurl failed with \p res, as
+ *        libcurl described it in \p curl_errstr.
+ *
+ * libcurl writes its error buffer only for the failures it describes, and
+ * leaves it empty for others, such as some that happen before the transfer
+ * starts. The error then names \p res, so its string is never empty.
+ */
+static rd_http_error_t *rd_http_curl_error_new(CURLcode res,
+                                               const char *curl_errstr) {
+        return rd_http_error_new(
+            -1, "%s", *curl_errstr ? curl_errstr : curl_easy_strerror(res));
 }
 
 void rd_http_req_destroy(rd_http_req_t *hreq) {
@@ -340,7 +365,7 @@ rd_http_error_t *rd_http_req_perform_sync(rd_http_req_t *hreq) {
 
         res = curl_easy_perform(hreq->hreq_curl);
         if (unlikely(res != CURLE_OK))
-                return rd_http_error_new(-1, "%s", hreq->hreq_curl_errstr);
+                return rd_http_curl_error_new(res, hreq->hreq_curl_errstr);
 
         curl_easy_getinfo(hreq->hreq_curl, CURLINFO_RESPONSE_CODE, &code);
         hreq->hreq_code = (int)code;
@@ -812,6 +837,78 @@ int unittest_http_get_params_append(void) {
 }
 
 /**
+ * @brief An HTTP error read from a response body, as
+ *        rd_http_req_perform_sync() reads a refusal's.
+ */
+static rd_http_error_t *ut_http_error_from_body(int code,
+                                                const char *body,
+                                                size_t body_size) {
+        rd_buf_t rbuf;
+        rd_http_error_t *herr;
+
+        rd_buf_init(&rbuf, 1, body_size ? body_size : 1);
+        if (body_size)
+                rd_buf_write(&rbuf, body, body_size);
+        herr = rd_http_error_new_from_buf(code, &rbuf);
+        rd_buf_destroy(&rbuf);
+
+        return herr;
+}
+
+/**
+ * @brief Every HTTP error has a non-empty string, which the OIDC token
+ *        refresh needs to record the failure and ask again.
+ */
+int unittest_http_error_strings(void) {
+        rd_http_error_t *herr;
+        RD_UT_BEGIN();
+
+        herr = ut_http_error_from_body(401, "denied", 6);
+        RD_UT_ASSERT(herr->code == 401 && !strcmp(herr->errstr, "denied"),
+                     "Expected the body as the error string, got %d \"%s\"",
+                     herr->code, herr->errstr);
+        rd_http_error_destroy(herr);
+
+        herr = ut_http_error_from_body(401, "", 0);
+        RD_UT_ASSERT(herr->code == 401 &&
+                         !strcmp(herr->errstr,
+                                 "Server did not provide an error string"),
+                     "Expected an empty body to name its absence, got "
+                     "%d \"%s\"",
+                     herr->code, herr->errstr);
+        rd_http_error_destroy(herr);
+
+        herr = ut_http_error_from_body(401, "\0refused", 8);
+        RD_UT_ASSERT(herr->code == 401 &&
+                         !strcmp(herr->errstr,
+                                 "Server did not provide an error string"),
+                     "Expected a body whose text is empty to name its "
+                     "absence, got %d \"%s\"",
+                     herr->code, herr->errstr);
+        rd_http_error_destroy(herr);
+
+        herr = rd_http_curl_error_new(CURLE_COULDNT_CONNECT,
+                                      "Failed to connect to localhost");
+        RD_UT_ASSERT(herr->code == -1 &&
+                         !strcmp(herr->errstr,
+                                 "Failed to connect to localhost"),
+                     "Expected libcurl's description, got %d \"%s\"",
+                     herr->code, herr->errstr);
+        rd_http_error_destroy(herr);
+
+        herr = rd_http_curl_error_new(CURLE_OUT_OF_MEMORY, "");
+        RD_UT_ASSERT(herr->code == -1 &&
+                         !strcmp(herr->errstr,
+                                 curl_easy_strerror(CURLE_OUT_OF_MEMORY)),
+                     "Expected an undescribed failure to name its code, "
+                     "got %d \"%s\"",
+                     herr->code, herr->errstr);
+        rd_http_error_destroy(herr);
+
+        RD_UT_PASS();
+}
+
+/**
  * @brief Unittest. Requires a (local) webserver to be set with env var
  *        RD_UT_HTTP_URL=http://localhost:1234/some-path
  *
@@ -825,6 +922,7 @@ int unittest_http(void) {
 
         fails += unittest_http_get();
         fails += unittest_http_get_params_append();
+        fails += unittest_http_error_strings();
 
         return fails;
 }
