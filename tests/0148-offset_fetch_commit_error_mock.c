@@ -524,6 +524,118 @@ void do_test_consumer_inflight_heartbeat_on_leave(
         SUB_TEST_PASS();
 }
 
+/** Consumers of do_test_OffsetCommit_coordinator_lost() */
+#define COORDINATOR_LOST_CONSUMER_CNT 8
+
+/**
+ * @brief A commit that is in flight when the connection to its coordinator is
+ *        lost is sent again once the coordinator is back (\p returns), and
+ *        fails, and lets its consumer close, if the coordinator stays away.
+ *
+ *        The commit is retried while its coordinator is looked up. Setting
+ *        the address that is found fails a retry that waits to be sent. That
+ *        must not mark the coordinator dead, which would look it up again
+ *        and fail the next retry in the same way, and such retries, which
+ *        don't count as retries, must not go on for as long as the
+ *        coordinator stays away.
+ *
+ *        A single commit may happen to be sent in time, so a number of
+ *        consumers, each in a group of its own, commit at once.
+ */
+static void do_test_OffsetCommit_coordinator_lost(rd_bool_t returns) {
+        const char *topic    = test_mk_topic_name(__FUNCTION__, 1);
+        const int timeout_ms = 6000;
+        /* A commit waits for at most timeout_ms in the queue of its
+         * coordinator and for at most timeout_ms without a coordinator.
+         * One whose coordinator returns needs a single lookup. */
+        const int max_wait_ms = returns ? 15000 : timeout_ms * 2 + 5000;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *bootstraps;
+        rd_kafka_t *consumers[COORDINATOR_LOST_CONSUMER_CNT];
+        rd_kafka_queue_t *replies[COORDINATOR_LOST_CONSUMER_CNT];
+        test_timing_t t_commit;
+        int i;
+
+        SUB_TEST_QUICK("coordinator %s", returns ? "returns" : "stays away");
+
+        test_curr->is_fatal_cb = test_error_is_not_fatal_cb;
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+        test_produce_msgs_easy_v(topic, 0, 0, 0, 1, 0, "bootstrap.servers",
+                                 bootstraps, NULL);
+
+        for (i = 0; i < COORDINATOR_LOST_CONSUMER_CNT; i++) {
+                rd_kafka_conf_t *conf;
+                char group[512];
+
+                rd_snprintf(group, sizeof(group), "%s_%d", topic, i);
+                test_conf_init(&conf, NULL, 60);
+                test_conf_set(conf, "bootstrap.servers", bootstraps);
+                test_conf_set(conf, "auto.offset.reset", "earliest");
+                test_conf_set(conf, "enable.auto.commit", "false");
+                if (!returns) {
+                        test_conf_set(conf, "session.timeout.ms",
+                                      tsprintf("%d", timeout_ms));
+                        test_conf_set(conf, "socket.timeout.ms",
+                                      tsprintf("%d", timeout_ms));
+                }
+                consumers[i] = test_create_consumer(group, NULL, conf, NULL);
+                test_consumer_subscribe(consumers[i], topic);
+        }
+
+        for (i = 0; i < COORDINATOR_LOST_CONSUMER_CNT; i++)
+                test_consumer_poll("consume", consumers[i], 0, -1, -1, 1, NULL);
+
+        /* The coordinator receives every commit and answers none */
+        rd_kafka_mock_broker_set_rtt(mcluster, 1, 3600 * 1000);
+        for (i = 0; i < COORDINATOR_LOST_CONSUMER_CNT; i++) {
+                replies[i] = rd_kafka_queue_new(consumers[i]);
+                TEST_CALL_ERR__(rd_kafka_commit_queue(consumers[i], NULL,
+                                                      replies[i], NULL, NULL));
+        }
+        rd_sleep(1);
+
+        TIMING_START(&t_commit, "commit");
+        rd_kafka_mock_broker_set_down(mcluster, 1);
+        rd_kafka_mock_broker_set_rtt(mcluster, 1, 0);
+        if (returns)
+                rd_kafka_mock_broker_set_up(mcluster, 1);
+
+        for (i = 0; i < COORDINATOR_LOST_CONSUMER_CNT; i++) {
+                int remains_ms =
+                    max_wait_ms - (int)(TIMING_DURATION(&t_commit) / 1000);
+                rd_kafka_event_t *rkev =
+                    rd_kafka_queue_poll(replies[i], RD_MAX(remains_ms, 0));
+
+                TEST_ASSERT(rkev != NULL,
+                            "consumer %d: no answer to the commit in %dms", i,
+                            max_wait_ms);
+                TEST_ASSERT(rd_kafka_event_type(rkev) ==
+                                RD_KAFKA_EVENT_OFFSET_COMMIT,
+                            "consumer %d: expected an offset commit event, "
+                            "not %s",
+                            i, rd_kafka_event_name(rkev));
+                TEST_ASSERT((rd_kafka_event_error(rkev) ==
+                             RD_KAFKA_RESP_ERR_NO_ERROR) == returns,
+                            "consumer %d: the commit returned %s", i,
+                            rd_kafka_err2name(rd_kafka_event_error(rkev)));
+                rd_kafka_event_destroy(rkev);
+                rd_kafka_queue_destroy(replies[i]);
+        }
+        TIMING_STOP(&t_commit);
+
+        for (i = 0; i < COORDINATOR_LOST_CONSUMER_CNT; i++) {
+                test_consumer_close(consumers[i]);
+                rd_kafka_destroy(consumers[i]);
+        }
+
+        test_mock_cluster_destroy(mcluster);
+        test_curr->is_fatal_cb = NULL;
+
+        SUB_TEST_PASS();
+}
+
 int main_0148_offset_fetch_commit_error_mock(int argc, char **argv) {
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -531,10 +643,16 @@ int main_0148_offset_fetch_commit_error_mock(int argc, char **argv) {
 
         TEST_SKIP_MOCK_CLUSTER(0);
 
+        do_test_OffsetCommit_coordinator_lost(rd_true);
+        /* Only the classic protocol lets a client set session.timeout.ms,
+         * which is how long a commit waits for a coordinator */
+        if (test_consumer_group_protocol_classic())
+                do_test_OffsetCommit_coordinator_lost(rd_false);
+
         if (test_consumer_group_protocol_classic()) {
                 TEST_SKIP(
-                    "Test not meaningful with 'classic' consumer group "
-                    "protocol\n");
+                    "Remaining tests not meaningful with 'classic' consumer "
+                    "group protocol\n");
                 return 0;
         }
 

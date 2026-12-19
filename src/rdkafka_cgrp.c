@@ -3711,15 +3711,20 @@ static void rd_kafka_cgrp_partition_del(rd_kafka_cgrp_t *rkcg,
 /**
  * @brief Defer offset commit (rko) until coordinator is available.
  *
+ * A commit may be deferred again, such as when the connection to the
+ * coordinator is lost before the commit is sent, until it has waited for
+ * session.timeout.ms since it was first deferred.
+ *
  * @returns 1 if the rko was deferred or 0 if the defer queue is disabled
- *          or rko already deferred.
+ *          or the rko has waited for as long as it may.
  */
 static int rd_kafka_cgrp_defer_offset_commit(rd_kafka_cgrp_t *rkcg,
                                              rd_kafka_op_t *rko,
                                              const char *reason) {
         /* wait_coord_q is disabled session.timeout.ms after
          * group close() has been initated. */
-        if (rko->rko_u.offset_commit.ts_timeout != 0 ||
+        if ((rko->rko_u.offset_commit.ts_timeout != 0 &&
+             rd_clock() >= rko->rko_u.offset_commit.ts_timeout) ||
             !rd_kafka_q_ready(rkcg->rkcg_wait_coord_q))
                 return 0;
 
@@ -3740,9 +3745,10 @@ static int rd_kafka_cgrp_defer_offset_commit(rd_kafka_cgrp_t *rkcg,
          * defined in KIP-848 as this property is deprecated from client
          * side in the new protocol.
          */
-        rko->rko_u.offset_commit.ts_timeout =
-            rd_clock() +
-            (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+        if (!rko->rko_u.offset_commit.ts_timeout)
+                rko->rko_u.offset_commit.ts_timeout =
+                    rd_clock() +
+                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
         rd_kafka_q_enq(rkcg->rkcg_wait_coord_q, rko);
 
         return 1;

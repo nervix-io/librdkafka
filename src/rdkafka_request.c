@@ -1683,7 +1683,8 @@ rd_kafka_handle_OffsetCommit_error(rd_kafka_broker_t *rkb,
  * @returns RD_KAFKA_RESP_ERR_NO_ERROR if all partitions were successfully
  *          committed,
  *          RD_KAFKA_RESP_ERR__IN_PROGRESS if a retry was scheduled,
- *          or any other error code if the request was not retried.
+ *          or any other error code if the request was not retried, which a
+ *          request that was never sent isn't.
  */
 rd_kafka_resp_err_t
 rd_kafka_handle_OffsetCommit(rd_kafka_t *rk,
@@ -1753,6 +1754,17 @@ err_parse:
         err = rkbuf->rkbuf_err;
 
 err:
+        /* A request that was never sent failed in its queue, which says
+         * nothing about the coordinator. Marking the coordinator dead for it
+         * would look the coordinator up again, and setting the address that
+         * is found fails the requests queued for the coordinator, the retry
+         * of this one included, which would mark it dead again, and so on.
+         * A retry wouldn't be limited either, since only a request that was
+         * sent counts it. Leave the commit to the caller, which defers it
+         * until the coordinator is available. */
+        if (request && !rd_kafka_buf_was_sent(request))
+                return err;
+
         if (!actions) /* Transport/Request-level error */
                 actions = rd_kafka_err_action(rkb, err, request,
 
