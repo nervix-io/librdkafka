@@ -55,6 +55,19 @@ static void rd_kafka_toppar_offset_retry(rd_kafka_toppar_t *rktp,
                                          const char *reason);
 
 
+/**
+ * @brief Take the version of an op that is about to be enqueued on the toppar.
+ *
+ * The toppar handler drops an op as outdated once it has served one with a
+ * newer version, so ops must be enqueued in the order of their versions.
+ * Take the version and enqueue the op under the same hold of the toppar lock.
+ * Otherwise another thread may take a newer version and get its op enqueued in
+ * between. For an op without a replyq, such as the FETCH_START of an assigned
+ * partition, nobody would then learn that it was never performed.
+ *
+ * @locality any thread
+ * @locks_required rd_kafka_toppar_lock()
+ */
 static RD_INLINE int32_t
 rd_kafka_toppar_version_new_barrier0(rd_kafka_toppar_t *rktp,
                                      const char *func,
@@ -2237,6 +2250,8 @@ static rd_kafka_op_res_t rd_kafka_toppar_op_serve(rd_kafka_t *rk,
  * Send command op to toppar (handled by toppar's thread).
  *
  * Locality: any thread
+ * Locks: toppar_lock(rktp) MUST be held since the op's version was taken,
+ *        see rd_kafka_toppar_version_new_barrier0().
  */
 static void rd_kafka_toppar_op0(rd_kafka_toppar_t *rktp,
                                 rd_kafka_op_t *rko,
@@ -2252,6 +2267,8 @@ static void rd_kafka_toppar_op0(rd_kafka_toppar_t *rktp,
  * Send command op to toppar (handled by toppar's thread).
  *
  * Locality: any thread
+ * Locks: toppar_lock(rktp) MUST be held since \p version was taken,
+ *        see rd_kafka_toppar_version_new_barrier0().
  */
 static void rd_kafka_toppar_op(rd_kafka_toppar_t *rktp,
                                rd_kafka_op_type_t type,
@@ -2282,6 +2299,8 @@ static void rd_kafka_toppar_op(rd_kafka_toppar_t *rktp,
  *  'replyq' is an optional queue for handling the consume_start ack.
  *
  * This is the thread-safe interface that can be called from any thread.
+ *
+ * Locks: toppar_lock(rktp) MUST NOT be held.
  */
 rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
                                                    rd_kafka_fetch_pos_t pos,
@@ -2295,6 +2314,8 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
                                     0 /* no fwd_app */);
         rd_kafka_q_unlock(rktp->rktp_fetchq);
 
+        rd_kafka_toppar_lock(rktp);
+
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
 
@@ -2307,6 +2328,8 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
         rd_kafka_toppar_op(rktp, RD_KAFKA_OP_FETCH_START, version, pos,
                            rktp->rktp_rkt->rkt_rk->rk_cgrp, replyq);
 
+        rd_kafka_toppar_unlock(rktp);
+
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 }
 
@@ -2316,10 +2339,13 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
  * This is thread-safe interface that can be called from any thread.
  *
  * Locality: any thread
+ * Locks: toppar_lock(rktp) MUST NOT be held.
  */
 rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_stop(rd_kafka_toppar_t *rktp,
                                                   rd_kafka_replyq_t replyq) {
         int32_t version;
+
+        rd_kafka_toppar_lock(rktp);
 
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
@@ -2331,6 +2357,8 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_stop(rd_kafka_toppar_t *rktp,
 
         rd_kafka_toppar_op(rktp, RD_KAFKA_OP_FETCH_STOP, version,
                            RD_KAFKA_FETCH_POS(-1, -1), NULL, replyq);
+
+        rd_kafka_toppar_unlock(rktp);
 
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 }
@@ -2344,11 +2372,15 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_stop(rd_kafka_toppar_t *rktp,
  * @param replyq is an optional queue for handling the ack.
  *
  * This is the thread-safe interface that can be called from any thread.
+ *
+ * @locks_acquired rd_kafka_toppar_lock()
  */
 rd_kafka_resp_err_t rd_kafka_toppar_op_seek(rd_kafka_toppar_t *rktp,
                                             rd_kafka_fetch_pos_t pos,
                                             rd_kafka_replyq_t replyq) {
         int32_t version;
+
+        rd_kafka_toppar_lock(rktp);
 
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
@@ -2360,6 +2392,8 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_seek(rd_kafka_toppar_t *rktp,
                      version);
 
         rd_kafka_toppar_op(rktp, RD_KAFKA_OP_SEEK, version, pos, NULL, replyq);
+
+        rd_kafka_toppar_unlock(rktp);
 
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 }
@@ -2373,6 +2407,7 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_seek(rd_kafka_toppar_t *rktp,
  * @param pause is 1 for pausing or 0 for resuming.
  *
  * @locality any
+ * @locks_acquired rd_kafka_toppar_lock()
  */
 rd_kafka_resp_err_t rd_kafka_toppar_op_pause_resume(rd_kafka_toppar_t *rktp,
                                                     int pause,
@@ -2381,19 +2416,16 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_pause_resume(rd_kafka_toppar_t *rktp,
         int32_t version;
         rd_kafka_op_t *rko = rd_kafka_op_new(RD_KAFKA_OP_PAUSE);
 
-        if (!pause) {
+        rd_kafka_toppar_lock(rktp);
+
+        if (!pause && !RD_KAFKA_TOPPAR_IS_PAUSED(rktp)) {
                 /* If partitions isn't paused, avoid bumping its version,
                  * as it'll result in resuming fetches from a stale
                  * next_fetch_start */
-                rd_bool_t is_paused = rd_false;
-                rd_kafka_toppar_lock(rktp);
-                is_paused = RD_KAFKA_TOPPAR_IS_PAUSED(rktp);
                 rd_kafka_toppar_unlock(rktp);
-                if (!is_paused) {
-                        rko->rko_replyq = replyq;
-                        rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR_NO_ERROR);
-                        return RD_KAFKA_RESP_ERR_NO_ERROR;
-                }
+                rko->rko_replyq = replyq;
+                rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR_NO_ERROR);
+                return RD_KAFKA_RESP_ERR_NO_ERROR;
         }
 
         /* Bump version barrier. */
@@ -2410,6 +2442,8 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_pause_resume(rd_kafka_toppar_t *rktp,
         rko->rko_u.pause.flag  = flag;
 
         rd_kafka_toppar_op0(rktp, rko, replyq);
+
+        rd_kafka_toppar_unlock(rktp);
 
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 }
